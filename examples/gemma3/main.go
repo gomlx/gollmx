@@ -118,6 +118,13 @@ func main() {
 		log.Fatal("Model builder is not a Gemma 3 builder")
 	}
 	cfg := builder.Gemma3Config()
+	imageTokenID = builder.ImageTokenID()
+	if v, ok := model.Config.SpecialTokenID("start_of_image_token_id"); ok {
+		startOfImageID = int32(v)
+	}
+	if v, ok := model.Config.SpecialTokenID("end_of_image_token_id"); ok {
+		endOfImageID = int32(v)
+	}
 	fmt.Printf("RoPE scaling factor: %.1f\n", cfg.RopeScalingFactor)
 	modelFn := builder.BuildModelFn()
 
@@ -126,7 +133,7 @@ func main() {
 		log.Fatal("--image specified but model has no vision encoder (use a multimodal GGUF)")
 	}
 
-	eosID := int32(1) // Gemma default EOS.
+	eosID := int32(model.Config.EOSTokenID())
 	if id, err := tok.SpecialTokenID(api.TokEndOfSentence); err == nil {
 		eosID = int32(id)
 	}
@@ -301,11 +308,11 @@ func loadAndPreprocessImage(path string, targetSize int) *tensors.Tensor {
 	return t
 }
 
-// Gemma 3 multimodal special token IDs.
-const (
-	imageTokenID      = int32(262144) // <image> soft token placeholder
-	startOfImageID    = int32(255999) // <start_of_image>
-	endOfImageID      = int32(256000) // <end_of_image>
+// Special token IDs, set from the model's tokenizer during initialization.
+var (
+	imageTokenID   int32
+	startOfImageID int32
+	endOfImageID   int32
 )
 
 // insertImageTokens inserts <start_of_image>, numPatches image tokens, and <end_of_image>

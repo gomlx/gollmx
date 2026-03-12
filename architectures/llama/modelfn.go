@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 
@@ -27,6 +28,11 @@ func (b *Builder) BuildModelFn() decode.ModelFn {
 
 		hidden := b.BuildEmbeddings(ctx, tokens)
 
+		// Merge image features into embeddings during prefill.
+		if aux != nil && aux.ImageFeatures != nil && seqLen > 1 {
+			hidden = common.MergeImageFeatures(hidden, aux.ImageFeatures, tokens, b.imageTokenID)
+		}
+
 		// Build position IDs [batch, seqLen] for RoPE.
 		posI64 := ConvertDType(positions, dtypes.Int64)
 		var positionIDs *Node
@@ -43,7 +49,7 @@ func (b *Builder) BuildModelFn() decode.ModelFn {
 		}
 
 		hidden = common.RMSNorm(ctx.In("norm"), hidden, cfg.RMSNormEps)
-		return b.applyLMHead(ctx, hidden, g)
+		return b.ApplyLMHead(ctx, hidden)
 	}
 }
 
@@ -71,12 +77,11 @@ func (b *Builder) attentionWithKV(ctx *context.Context, hidden, positionIDs *Nod
 	batchSize := hidden.Shape().Dimensions[0]
 	headDim := cfg.KVHeadDim()
 	kvHeads := cfg.KVHeads()
-	headsPerGroup := cfg.HeadsPerKVGroup()
 
 	// Q, K, V projections.
-	query := common.DenseWeightOnly(attnCtx.In("query"), hidden)
-	key := common.DenseWeightOnly(attnCtx.In("key"), hidden)
-	value := common.DenseWeightOnly(attnCtx.In("value"), hidden)
+	query := b.denseOrQuantized(attnCtx.In("query"), hidden)
+	key := b.denseOrQuantized(attnCtx.In("key"), hidden)
+	value := b.denseOrQuantized(attnCtx.In("value"), hidden)
 
 	// Reshape to [batch, heads, seq, head_dim].
 	query = Reshape(query, batchSize, seqLen, cfg.NumAttentionHeads, headDim)
@@ -94,64 +99,41 @@ func (b *Builder) attentionWithKV(ctx *context.Context, hidden, positionIDs *Nod
 	// Store K/V in cache and retrieve full cached K/V.
 	cachedKey, cachedValue := kv.WriteRead(attnCtx, g, key, value)
 
-	// Expand KV heads for GQA.
-	if headsPerGroup > 1 {
-		cachedKey = common.RepeatKV(cachedKey, headsPerGroup)
-		cachedValue = common.RepeatKV(cachedValue, headsPerGroup)
-	}
-
-	// Attention scores: [batch, heads, seqLen, keySeqLen].
+	// Build boolean attention mask and call attention.Core.
+	// attention.Core handles GQA internally (no RepeatKV needed).
 	keySeqLen := kv.KeySeqLen()
-	scores := Einsum("bhqd,bhkd->bhqk", query, cachedKey)
-	scale := ConstAs(scores, 1.0/math.Sqrt(float64(headDim)))
-	scores = Mul(scores, scale)
+	scale := 1.0 / math.Sqrt(float64(headDim))
+	mask := b.buildBooleanMask(g, kv, aux, seqLen, keySeqLen)
 
-	// Apply mask.
-	if seqLen > 1 {
-		// Prefill: use causal mask.
-		causalMask := common.CreateCausalMask(g, seqLen, scores.DType())
-		if keySeqLen > seqLen {
-			padWidth := keySeqLen - seqLen
-			negInfPad := MulScalar(Ones(g, shapes.Make(scores.DType(), 1, 1, seqLen, padWidth)), -1e9)
-			causalMask = Concatenate([]*Node{causalMask, negInfPad}, 3)
-		}
-		scores = Add(scores, causalMask)
-	} else {
-		// Decode: use accessor's mask (valid cache positions).
-		baseMask := kv.Mask(g, seqLen) // [batch, 1, 1, keySeqLen] bool
-		floatMask := Where(baseMask, ZerosLike(scores), MulScalar(OnesLike(scores), -1e9))
-		scores = Add(scores, floatMask)
-	}
-
-	attnWeights := Softmax(scores, -1)
-	attnOutput := Einsum("bhqk,bhkd->bhqd", attnWeights, cachedValue)
+	output, _ := attention.Core(nil, query, cachedKey, cachedValue, scale, mask, 0, attention.LayoutBHSD, false, false)
 
 	// Reshape: [batch, heads, seq, headDim] -> [batch, seq, heads*headDim]
-	attnOutput = Transpose(attnOutput, 1, 2)
-	attnOutput = Reshape(attnOutput, batchSize, seqLen, cfg.NumAttentionHeads*headDim)
+	output = Transpose(output, 1, 2)
+	output = Reshape(output, batchSize, seqLen, cfg.NumAttentionHeads*headDim)
 
-	return common.DenseWeightOnly(attnCtx.In("output"), attnOutput)
+	return b.denseOrQuantized(attnCtx.In("output"), output)
 }
 
-// applyLMHead applies the language model head to produce logits.
-func (b *Builder) applyLMHead(ctx *context.Context, hidden *Node, g *Graph) *Node {
-	lmHeadCtx := ctx.In("lm_head")
-	lmHeadVar := lmHeadCtx.GetVariableByScopeAndName(lmHeadCtx.Scope(), "weights")
-	if lmHeadVar != nil {
-		return common.DenseWeightOnly(lmHeadCtx, hidden)
+// buildBooleanMask builds a boolean attention mask combining the KV cache
+// validity mask with causal masking.
+// Returns a mask shaped [batch, 1, seqLen, keySeqLen] where true = attend.
+func (b *Builder) buildBooleanMask(g *Graph, kv attention.KVCacheAccessor, aux *decode.AuxInputs, seqLen, keySeqLen int) *Node {
+	if seqLen > 1 {
+		// Prefill: use full causal mask [1, 1, seqLen, keySeqLen].
+		if keySeqLen < seqLen {
+			panic(fmt.Sprintf("llama: keySeqLen (%d) < seqLen (%d) during prefill", keySeqLen, seqLen))
+		}
+		causalMask := LowerTriangular(g, seqLen)
+		causalMask = Reshape(causalMask, 1, 1, seqLen, seqLen)
+
+		if keySeqLen > seqLen {
+			padWidth := keySeqLen - seqLen
+			falsePad := BroadcastPrefix(Const(g, false), 1, 1, seqLen, padWidth)
+			causalMask = Concatenate([]*Node{causalMask, falsePad}, 3)
+		}
+		return causalMask
 	}
 
-	// Tied embeddings: reuse token embedding weight.
-	embCtx := ctx.In("embeddings")
-	embVar := embCtx.GetVariableByScopeAndName(embCtx.Scope(), "embeddings")
-	if embVar == nil {
-		panic("applyLMHead: no lm_head weights and no embedding weights for tied embeddings")
-	}
-	embWeight := embVar.ValueGraph(g) // [vocabSize, hiddenSize]
-	return Einsum("bsh,vh->bsv", hidden, embWeight)
-}
-
-// LlamaConfig returns the Llama-specific configuration.
-func (b *Builder) LlamaConfig() *Config {
-	return b.config
+	// Decode: use the KV cache accessor's validity mask.
+	return kv.Mask(g, seqLen)
 }
